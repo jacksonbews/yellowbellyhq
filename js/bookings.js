@@ -11,7 +11,10 @@
 var Bookings = (function () {
   var api = {};
   var CFG_KEY = "ybhq_airtable_cfg";
-  var CACHE_KEY = "ybhq_airtable_cache";
+  // v2: rows now carry `date` = Booking Date and `shootDate` = appointment
+  // date. Bumping the key drops caches built the old way (date = shoot date).
+  var CACHE_KEY = "ybhq_airtable_cache_v2";
+  var OLD_CACHE_KEYS = ["ybhq_airtable_cache"];
   var INK = "#111111";
   var GRID = "#ececec";
   var fetchState = { loading: false, error: null };
@@ -39,6 +42,30 @@ var Bookings = (function () {
     if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
     var d = new Date(raw);
     return isNaN(d) ? null : d.toISOString().slice(0, 10);
+  }
+
+  /* ---------------- Europe/London calendar days ----------------
+     Airtable's Bookings Dashboard counts days in London time, so HQ does
+     too, whatever timezone the viewer's browser is in. */
+  var LONDON_FMT = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/London", year: "numeric", month: "2-digit", day: "2-digit" });
+  function londonDay(d) { return LONDON_FMT.format(d); }            // -> YYYY-MM-DD
+  function londonToday() { return londonDay(new Date()); }
+  /* A Booking Date value as a London calendar day. A date-only value is kept
+     as stored; a date-time (e.g. a created-time field, sent in UTC) is
+     converted, so a 00:30 BST booking lands on the right day. */
+  function londonDate(raw) {
+    if (raw == null || raw === "") return null;
+    var s = String(raw);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+    var d = new Date(raw);
+    return isNaN(d) ? isoDate(raw) : londonDay(d);
+  }
+  /* calendar arithmetic on YYYY-MM-DD strings, done in UTC so the viewer's
+     own timezone can never shift the day */
+  function addDays(iso, n) {
+    var x = new Date(iso + "T00:00:00Z");
+    x.setUTCDate(x.getUTCDate() + n);
+    return x.toISOString().slice(0, 10);
   }
 
   /* ---------------- sample data (deterministic) ---------------- */
@@ -152,15 +179,41 @@ var Bookings = (function () {
     return out;
   }
 
+  /* the exact-named column if any record has it, else null */
+  function namedField(records, name) {
+    var re = new RegExp("^" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", "i");
+    for (var i = 0; i < records.length; i++) {
+      var keys = Object.keys(records[i].fields || {});
+      for (var k = 0; k < keys.length; k++) if (re.test(keys[k])) return keys[k];
+    }
+    return null;
+  }
+
+  /* Bookings table. Two dates, matching the Airtable Bookings Dashboard:
+       date      = Booking Date (day the booking was taken) — Today, Last 7
+                   days, Daily, Weekly and Monthly bookings count by this
+       shootDate = appointment date — "Clients shot per month" counts by this
+     Airtable leaves empty fields out of a record, so look across all records
+     for the named columns, not just the first. */
   function normalize(records) {
     if (!records.length) return [];
     var F = detectFields(records);
+    var bookingField = namedField(records, "Booking Date");
+    var shootField = namedField(records, "Clean appointment date") || F.date;
+    var monthKeyField = namedField(records, "Month Key");
+    var dateField = bookingField || F.date;   // auto-detect only if Booking Date is missing
     return records.map(function (r) {
       var f = r.fields || {};
-      var iso = F.date ? isoDate(f[F.date]) : null;
+      var iso = dateField ? (bookingField ? londonDate(f[dateField]) : isoDate(f[dateField])) : null;
+      var shoot = shootField ? isoDate(f[shootField]) : null;
+      if (!shoot && monthKeyField) {
+        var mk = str(f[monthKeyField]);
+        if (/^\d{4}-\d{2}/.test(mk)) shoot = mk.slice(0, 7) + "-01";   // month-level is all that chart needs
+      }
       var mName = F.month ? str(f[F.month]) : (iso ? MONTHS[+iso.slice(5, 7) - 1] : "");
       return {
         date: iso,
+        shootDate: shoot,
         monthName: mName,
         location: F.loc ? (str(f[F.loc]) || "Unknown") : "Unknown",
         photographer: F.photographer ? str(f[F.photographer]) : "",
@@ -337,6 +390,12 @@ var Bookings = (function () {
   api.render = function (main) {
     if (!Store.canViewPage("bookings")) { App.go("tasks"); return; }
     var canEdit = Store.canManageTeam();
+    OLD_CACHE_KEYS.forEach(function (k) { try { localStorage.removeItem(k); } catch (e) {} });
+    // connected but nothing cached yet (first load after the cache format
+    // changed): fetch now instead of showing an empty page until ↻ Refresh
+    if (api.isConnected() && !localStorage.getItem(CACHE_KEY) && !fetchState.loading && !fetchState.error) {
+      refresh(function () { if (App.current() === "bookings") api.render(main); });
+    }
     var data = currentRows();
     var rows = data.rows;
 
@@ -463,10 +522,10 @@ var Bookings = (function () {
     var hasDate = rows.some(function (r) { return r.date; });
 
     if (hasDate && locs.length) {
-      // Today + Last 7 days per location (from the booking date)
-      var today = UI.todayStr();
-      var since = new Date(); since.setDate(since.getDate() - 6);
-      var sinceStr = since.toISOString().slice(0, 10);
+      // Today + Last 7 days per location, by Booking Date, in London time.
+      // "Last 7 days" matches Airtable: today plus the 7 days before (8 days).
+      var today = londonToday();
+      var sinceStr = addDays(today, -7);
       function cnt(loc, from, to) {
         return rows.filter(function (r) { return r.date && r.location === loc && r.date >= from && r.date <= to; }).length;
       }
@@ -499,9 +558,10 @@ var Bookings = (function () {
     return locs.length ? locs.slice(0, 4) : null;
   }
   function mondayISO(iso) {
-    var x = new Date(iso + "T00:00:00");
-    x.setDate(x.getDate() - ((x.getDay() + 6) % 7));
-    return x.toISOString().slice(0, 10);
+    // UTC throughout: parsing local midnight then calling toISOString()
+    // slipped back a day for viewers east of UTC (e.g. London in summer)
+    var x = new Date(iso + "T00:00:00Z");
+    return addDays(iso, -((x.getUTCDay() + 6) % 7));
   }
 
   /* ---------------- shared grouped bar chart (bars per bucket × series) ----------------
@@ -551,12 +611,12 @@ var Bookings = (function () {
   }
   function catColor(n, i) { return CAT[i % CAT.length]; }
 
-  /* ---------------- daily bookings (last 14 days) ---------------- */
+  /* ---------------- daily bookings (last 8 days: today + 7, London time) ---------------- */
   function dailyChart(rows) {
     if (!rows.some(function (r) { return r.date; })) return null;
     var locs = chartLocs(rows); if (!locs) return null;
-    var days = [], t = new Date(); t.setHours(0, 0, 0, 0);
-    for (var i = 13; i >= 0; i--) { var d = new Date(t); d.setDate(d.getDate() - i); days.push(d.toISOString().slice(0, 10)); }
+    var days = [], today = londonToday();
+    for (var i = 7; i >= 0; i--) days.push(addDays(today, -i));
     var counts = {};
     days.forEach(function (day) { counts[day] = {}; locs.forEach(function (l) { counts[day][l] = 0; }); });
     rows.forEach(function (r) { if (r.date && counts[r.date] && counts[r.date][r.location] !== undefined) counts[r.date][r.location]++; });
@@ -568,9 +628,9 @@ var Bookings = (function () {
     if (!rows.some(function (r) { return r.date; })) return null;
     var locs = chartLocs(rows); if (!locs) return null;
     var WEEKS = 26;
-    var mon = new Date(); mon.setHours(0, 0, 0, 0); mon.setDate(mon.getDate() - ((mon.getDay() + 6) % 7));
+    var mon = mondayISO(londonToday());
     var weeks = [];
-    for (var i = WEEKS - 1; i >= 0; i--) { var d = new Date(mon); d.setDate(d.getDate() - i * 7); weeks.push(d.toISOString().slice(0, 10)); }
+    for (var i = WEEKS - 1; i >= 0; i--) weeks.push(addDays(mon, -i * 7));
     var counts = {};
     weeks.forEach(function (w) { counts[w] = {}; locs.forEach(function (l) { counts[w][l] = 0; }); });
     rows.forEach(function (r) { if (r.date) { var wk = mondayISO(r.date); if (counts[wk] && counts[wk][r.location] !== undefined) counts[wk][r.location]++; } });
@@ -612,16 +672,20 @@ var Bookings = (function () {
   }
 
   /* ---------------- clients shot per month (distinct clients, by location) ---------------- */
+  /* Counts by APPOINTMENT date (Airtable's "Month Key"), never Booking Date.
+     Live rows carry shootDate; sample rows have only `date`, so use that. */
+  function shootDay(r) { return r.shootDate !== undefined ? r.shootDate : r.date; }
   function clientsShotChart(rows) {
-    if (!rows.some(function (r) { return r.date; }) || !rows.some(function (r) { return r.client; })) return null;
+    if (!rows.some(shootDay) || !rows.some(function (r) { return r.client; })) return null;
     var locs = chartLocs(rows); if (!locs) return null;
-    var years = {}; rows.forEach(function (r) { if (r.date) years[r.date.slice(0, 4)] = true; });
+    var years = {}; rows.forEach(function (r) { var d = shootDay(r); if (d) years[d.slice(0, 4)] = true; });
     var yr = Object.keys(years).sort().pop(); if (!yr) return null;
     var buckets = []; for (var m = 1; m <= 12; m++) buckets.push(yr + "-" + (m < 10 ? "0" : "") + m);
     var seen = {}; buckets.forEach(function (b) { locs.forEach(function (l) { seen[b + "|" + l] = Object.create(null); }); });
     rows.forEach(function (r) {
-      if (r.date && r.date.slice(0, 4) === yr && r.client) {
-        var key = r.date.slice(0, 7) + "|" + r.location;
+      var d = shootDay(r);
+      if (d && d.slice(0, 4) === yr && r.client) {
+        var key = d.slice(0, 7) + "|" + r.location;
         if (seen[key]) seen[key][r.client.toLowerCase().trim()] = 1;
       }
     });
