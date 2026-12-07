@@ -13,8 +13,9 @@ var Bookings = (function () {
   var CFG_KEY = "ybhq_airtable_cfg";
   // v2: rows now carry `date` = Booking Date and `shootDate` = appointment
   // date. Bumping the key drops caches built the old way (date = shoot date).
-  var CACHE_KEY = "ybhq_airtable_cache_v2";
-  var OLD_CACHE_KEYS = ["ybhq_airtable_cache"];
+  // v3: photographer = "Photographer (canonical)"; shootDate in London time.
+  var CACHE_KEY = "ybhq_airtable_cache_v3";
+  var OLD_CACHE_KEYS = ["ybhq_airtable_cache", "ybhq_airtable_cache_v2"];
   var INK = "#111111";
   var GRID = "#ececec";
   var fetchState = { loading: false, error: null };
@@ -199,13 +200,15 @@ var Bookings = (function () {
     if (!records.length) return [];
     var F = detectFields(records);
     var bookingField = namedField(records, "Booking Date");
-    var shootField = namedField(records, "Clean appointment date") || F.date;
+    var shootField = namedField(records, "Clean appointment date") || namedField(records, "Appointment Date") || F.date;
+    // Airtable's photographer pies slice by the canonical name (merges spellings)
+    var photField = namedField(records, "Photographer (canonical)") || F.photographer;
     var monthKeyField = namedField(records, "Month Key");
     var dateField = bookingField || F.date;   // auto-detect only if Booking Date is missing
     return records.map(function (r) {
       var f = r.fields || {};
       var iso = dateField ? (bookingField ? londonDate(f[dateField]) : isoDate(f[dateField])) : null;
-      var shoot = shootField ? isoDate(f[shootField]) : null;
+      var shoot = shootField ? londonDate(f[shootField]) : null;
       if (!shoot && monthKeyField) {
         var mk = str(f[monthKeyField]);
         if (/^\d{4}-\d{2}/.test(mk)) shoot = mk.slice(0, 7) + "-01";   // month-level is all that chart needs
@@ -216,7 +219,7 @@ var Bookings = (function () {
         shootDate: shoot,
         monthName: mName,
         location: F.loc ? (str(f[F.loc]) || "Unknown") : "Unknown",
-        photographer: F.photographer ? str(f[F.photographer]) : "",
+        photographer: photField ? str(f[photField]) : "",
         client: F.client ? str(f[F.client]) : "",
         status: F.status ? str(f[F.status]) : ""
       };
@@ -1013,15 +1016,25 @@ var Bookings = (function () {
       svg += '<text x="' + (legX + 16) + '" y="' + ly + '" class="ax">' + UI.esc(n) + "</text>";
     });
     svg += "</svg>";
-    var card = UI.el('<div class="chart-card bk-pie-card"><div class="comments-title">Photographers</div><div class="bk-pie-sub">' + UI.esc(city) + "</div>" + svg + "</div>");
+    var card = UI.el('<div class="chart-card bk-pie-card"><div class="comments-title">Photographers</div><div class="bk-pie-sub">' + UI.esc(city) + " · " + PIE_SUB + "</div>" + svg + "</div>");
     attachTips(card);
     return card;
   }
+  /* Matches Airtable's Bookings Dashboard: each pie counts shoots whose
+     APPOINTMENT date is today or the 30 days before it (London time).
+     Booking Date is not used here. Rows outside the window are left out. */
+  var PIE_DAYS = 30, PIE_SUB = "Shoots in the last 30 days";
   function photographerPies(rows) {
     var locs = chartLocs(rows);
     if (!locs || !rows.some(function (r) { return r.photographer; })) return [];
+    var today = londonToday(), from = addDays(today, -PIE_DAYS);
+    var inWindow = rows.filter(function (r) { var d = shootDay(r); return d && d >= from && d <= today; });
     var cards = [];
-    locs.forEach(function (city) { var c = photographerPie(rows, city); if (c) cards.push(c); });
+    locs.forEach(function (city) {
+      var c = photographerPie(inWindow, city);
+      cards.push(c || UI.el('<div class="chart-card bk-pie-card"><div class="comments-title">Photographers</div><div class="bk-pie-sub">' +
+        UI.esc(city) + " · " + PIE_SUB + '</div><div class="empty" style="padding:24px 0">No shoots in the last 30 days</div></div>'));
+    });
     return cards;
   }
 
