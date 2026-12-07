@@ -14,8 +14,10 @@ var Bookings = (function () {
   // v2: rows now carry `date` = Booking Date and `shootDate` = appointment
   // date. Bumping the key drops caches built the old way (date = shoot date).
   // v3: photographer = "Photographer (canonical)"; shootDate in London time.
-  var CACHE_KEY = "ybhq_airtable_cache_v3";
-  var OLD_CACHE_KEYS = ["ybhq_airtable_cache", "ybhq_airtable_cache_v2"];
+  // v4: every table read by exact Airtable field name (monthKey, week,
+  //     canonical gallery country/photographer, Sessions, Re-Edit %).
+  var CACHE_KEY = "ybhq_airtable_cache_v4";
+  var OLD_CACHE_KEYS = ["ybhq_airtable_cache", "ybhq_airtable_cache_v2", "ybhq_airtable_cache_v3"];
   var INK = "#111111";
   var GRID = "#ececec";
   var fetchState = { loading: false, error: null };
@@ -204,6 +206,7 @@ var Bookings = (function () {
     // Airtable's photographer pies slice by the canonical name (merges spellings)
     var photField = namedField(records, "Photographer (canonical)") || F.photographer;
     var monthKeyField = namedField(records, "Month Key");
+    var weekField = namedField(records, "Week (Monday start)");
     var dateField = bookingField || F.date;   // auto-detect only if Booking Date is missing
     return records.map(function (r) {
       var f = r.fields || {};
@@ -214,9 +217,14 @@ var Bookings = (function () {
         if (/^\d{4}-\d{2}/.test(mk)) shoot = mk.slice(0, 7) + "-01";   // month-level is all that chart needs
       }
       var mName = F.month ? str(f[F.month]) : (iso ? MONTHS[+iso.slice(5, 7) - 1] : "");
+      // Month Key = appointment month (YYYY-MM); Week (Monday start) = Monday of the Booking Date
+      var mkey = monthKeyField ? str(f[monthKeyField]).slice(0, 7) : "";
+      var wk = weekField ? isoDate(f[weekField]) : null;
       return {
         date: iso,
         shootDate: shoot,
+        monthKey: /^\d{4}-\d{2}$/.test(mkey) ? mkey : (shoot ? shoot.slice(0, 7) : null),
+        week: wk || (iso ? mondayISO(iso) : null),
         monthName: mName,
         location: F.loc ? (str(f[F.loc]) || "Unknown") : "Unknown",
         photographer: photField ? str(f[photField]) : "",
@@ -227,23 +235,34 @@ var Bookings = (function () {
   }
 
   /* rows from the "Galleries and top 10" table (own shape + gallery flag) */
+  /* exact Airtable field name if present, else the auto-detected fallback */
+  function pick(records, name, fallback) { return namedField(records, name) || fallback || null; }
+
+  /* "Galleries and top 10" table. Grouped by the canonical columns: raw
+     Country has variants like "LA " (trailing space) that split a series. */
   function normalizeGallery(records) {
     if (!records.length) return [];
     var F = detectFields(records);
+    var locField = pick(records, "Country (canonical)", F.loc);
+    var photField = pick(records, "Photographer (canonical)", F.photographer);
+    var dateField = pick(records, "Month Date", F.date);
+    var keyField = namedField(records, "Month Key");
+    var galField = pick(records, "Gallery?", F.gallery), topField = pick(records, "Top 10?", F.top10);
     return records.map(function (r) {
       var f = r.fields || {};
-      var iso = F.date ? isoDate(f[F.date]) : null;
+      var iso = dateField ? isoDate(f[dateField]) : null;
+      if (!iso && keyField && /^\d{4}-\d{2}/.test(str(f[keyField]))) iso = str(f[keyField]).slice(0, 7) + "-01";
       var mName = F.month ? str(f[F.month]) : (iso ? MONTHS[+iso.slice(5, 7) - 1] : "");
       function truthy(v) { return v === true || v === 1 || v === "checked" || v === "true" || v === "Yes"; }
       return {
         date: iso,
         monthName: mName,
-        location: F.loc ? (str(f[F.loc]) || "Unknown") : "Unknown",
-        photographer: F.photographer ? str(f[F.photographer]) : "",
+        location: locField ? (str(f[locField]).trim() || "Unknown") : "Unknown",
+        photographer: photField ? str(f[photField]).trim() : "",
         client: F.client ? str(f[F.client]) : "",
         // if there's no explicit Gallery? column, treat every row as a gallery
-        isGallery: F.gallery ? truthy(f[F.gallery]) : true,
-        isTop10: F.top10 ? truthy(f[F.top10]) : false
+        isGallery: galField ? truthy(f[galField]) : true,
+        isTop10: topField ? truthy(f[topField]) : false
       };
     }).filter(function (r) { return (r.location && r.location !== "Unknown") || r.date || r.monthName; });
   }
@@ -261,30 +280,45 @@ var Bookings = (function () {
   }
   function numVal(raw) { return typeof raw === "number" ? raw : (raw != null ? parseFloat(raw) || 0 : 0); }
 
-  /* rows from the "Website traffic" table: a numeric value per date per location */
+  /* rows from the "Website traffic" table: Sessions per Pretty Date per
+     Location (a formula giving LA / LDN / NYC / Other). Only the three
+     markets are kept, as in Airtable; "Other" is dropped. */
+  var TRAFFIC_MARKETS = ["LA", "LDN", "NYC"];
   function normalizeTraffic(records) {
     if (!records.length) return [];
-    var F = detectFields(records), valField = detectValueField(records, F);
+    var F = detectFields(records);
+    var dateField = pick(records, "Pretty Date", F.date);
+    var locField = pick(records, "Location", F.loc);
+    var valField = pick(records, "Sessions", detectValueField(records, F));
     return records.map(function (r) {
       var f = r.fields || {};
-      return { date: F.date ? isoDate(f[F.date]) : null, location: F.loc ? (str(f[F.loc]) || "Unknown") : "Unknown", value: valField != null ? numVal(f[valField]) : 0 };
-    }).filter(function (r) { return r.date; });
+      return { date: dateField ? isoDate(f[dateField]) : null, location: locField ? str(f[locField]).trim() : "", value: valField != null ? numVal(f[valField]) : 0 };
+    }).filter(function (r) { return r.date && TRAFFIC_MARKETS.indexOf(r.location) >= 0; });
   }
 
   /* rows from the "Edits" table: a numeric edit count per month per location */
+  /* "Edits" table: one row per Location per Month (a date, last day of the
+     month). "Re-Edit %" is a decimal formula; "Re-Edit" is a count and is
+     NOT the percentage. */
   function normalizeEdits(records) {
     if (!records.length) return [];
-    var F = detectFields(records), valField = detectValueField(records, F);
+    var F = detectFields(records);
+    var dateField = pick(records, "Month", F.date);
+    var locField = pick(records, "Location", F.loc);
+    var valField = pick(records, "Edits", detectValueField(records, F));
+    var reField = namedField(records, "Re-Edit %");
+    var exField = pick(records, "Express", F.express);
     return records.map(function (r) {
       var f = r.fields || {};
-      var iso = F.date ? isoDate(f[F.date]) : null;
-      var mName = F.month ? str(f[F.month]) : (iso ? MONTHS[+iso.slice(5, 7) - 1] : "");
+      var iso = dateField ? isoDate(f[dateField]) : null;
+      var mName = iso ? MONTHS[+iso.slice(5, 7) - 1] : (F.month ? str(f[F.month]) : "");
+      var re = reField ? f[reField] : null;
       return {
         date: iso, monthName: mName,
-        location: F.loc ? (str(f[F.loc]) || "Unknown") : "Unknown",
+        location: locField ? (str(f[locField]).trim() || "Unknown") : "Unknown",
         value: valField != null ? numVal(f[valField]) : 0,
-        reEdits: F.reEdits ? (f[F.reEdits] != null ? numVal(f[F.reEdits]) : null) : null,
-        express: F.express ? numVal(f[F.express]) : null
+        reEdits: re != null && re !== "" && typeof re !== "object" ? numVal(re) : null,
+        express: exField ? numVal(f[exField]) : null
       };
     }).filter(function (r) { return (r.location && r.location !== "Unknown") || r.date || r.monthName; });
   }
@@ -626,17 +660,22 @@ var Bookings = (function () {
     return groupedBarChart("Daily bookings", days, counts, locs, 980, 300);
   }
 
-  /* ---------------- weekly bookings (last 26 weeks) ---------------- */
+  /* ---------------- weekly bookings (2025-12-29 → this week) ---------------- */
+  var WEEKLY_START = "2025-12-29";   // first week on Airtable's Weekly bookings chart (a Monday)
   function weeklyChart(rows) {
     if (!rows.some(function (r) { return r.date; })) return null;
     var locs = chartLocs(rows); if (!locs) return null;
-    var WEEKS = 26;
+    // every week from WEEKLY_START to this week, as in Airtable (no rolling
+    // window); a row's week is its "Week (Monday start)" (from Booking Date)
     var mon = mondayISO(londonToday());
     var weeks = [];
-    for (var i = WEEKS - 1; i >= 0; i--) weeks.push(addDays(mon, -i * 7));
+    for (var w = WEEKLY_START; w <= mon; w = addDays(w, 7)) weeks.push(w);
     var counts = {};
     weeks.forEach(function (w) { counts[w] = {}; locs.forEach(function (l) { counts[w][l] = 0; }); });
-    rows.forEach(function (r) { if (r.date) { var wk = mondayISO(r.date); if (counts[wk] && counts[wk][r.location] !== undefined) counts[wk][r.location]++; } });
+    rows.forEach(function (r) {
+      var wk = r.week || (r.date ? mondayISO(r.date) : null);
+      if (wk && counts[wk] && counts[wk][r.location] !== undefined) counts[wk][r.location]++;
+    });
     var W = Math.max(980, weeks.length * 50 + 160);
     return groupedBarChart("Weekly bookings", weeks, counts, locs, W, 320);
   }
@@ -674,26 +713,25 @@ var Bookings = (function () {
     return groupedBarChart("Monthly bookings", buckets, counts, locs, Math.max(760, buckets.length * 92 + 160), 320);
   }
 
-  /* ---------------- clients shot per month (distinct clients, by location) ---------------- */
-  /* Counts by APPOINTMENT date (Airtable's "Month Key"), never Booking Date.
-     Live rows carry shootDate; sample rows have only `date`, so use that. */
+  /* ---------------- clients shot per month (bookings rows, by location) ---------------- */
+  /* Counts rows by APPOINTMENT month (Airtable's "Month Key"), never Booking
+     Date, across every month present, oldest first. Live rows carry
+     monthKey/shootDate; sample rows have only `date`, so use that. */
   function shootDay(r) { return r.shootDate !== undefined ? r.shootDate : r.date; }
+  function shootMonth(r) { if (r.monthKey) return r.monthKey; var d = shootDay(r); return d ? d.slice(0, 7) : null; }
   function clientsShotChart(rows) {
-    if (!rows.some(shootDay) || !rows.some(function (r) { return r.client; })) return null;
+    if (!rows.some(shootMonth)) return null;
     var locs = chartLocs(rows); if (!locs) return null;
-    var years = {}; rows.forEach(function (r) { var d = shootDay(r); if (d) years[d.slice(0, 4)] = true; });
-    var yr = Object.keys(years).sort().pop(); if (!yr) return null;
-    var buckets = []; for (var m = 1; m <= 12; m++) buckets.push(yr + "-" + (m < 10 ? "0" : "") + m);
-    var seen = {}; buckets.forEach(function (b) { locs.forEach(function (l) { seen[b + "|" + l] = Object.create(null); }); });
-    rows.forEach(function (r) {
-      var d = shootDay(r);
-      if (d && d.slice(0, 4) === yr && r.client) {
-        var key = d.slice(0, 7) + "|" + r.location;
-        if (seen[key]) seen[key][r.client.toLowerCase().trim()] = 1;
-      }
-    });
+    var set = {}; rows.forEach(function (r) { var m = shootMonth(r); if (m) set[m] = true; });
+    var months = Object.keys(set).sort(); if (!months.length) return null;
+    var lbl = {}; months.forEach(function (ym) { lbl[ym] = monthLabelFull(ym); });
+    var buckets = months.map(function (ym) { return lbl[ym]; });
     var counts = {};
-    buckets.forEach(function (b) { counts[b] = {}; locs.forEach(function (l) { counts[b][l] = Object.keys(seen[b + "|" + l] || {}).length; }); });
+    buckets.forEach(function (b) { counts[b] = {}; locs.forEach(function (l) { counts[b][l] = 0; }); });
+    rows.forEach(function (r) {
+      var b = lbl[shootMonth(r)];
+      if (b && counts[b][r.location] !== undefined) counts[b][r.location]++;
+    });
     return groupedBarChart("Clients shot per month", buckets, counts, locs, Math.max(980, buckets.length * 82 + 160), 320);
   }
 
@@ -703,7 +741,8 @@ var Bookings = (function () {
     valueOf = valueOf || function () { return 1; };
     var buckets = [], counts = {};
     if (rows.some(function (r) { return r.date; })) {
-      var months = monthKeysPresent(rows).slice(-12);
+      // every month in the table (Oct 2025 onwards), not a rolling 12
+      var months = monthKeysPresent(rows);
       if (!months.length) return { buckets: [], counts: {} };
       var lbl = {}; months.forEach(function (ym) { lbl[ym] = monthLabelFull(ym); });
       buckets = months.map(function (ym) { return lbl[ym]; });
@@ -729,8 +768,11 @@ var Bookings = (function () {
     return gal.length ? gal : galleries;
   }
 
+  /* Galleries per month counts EVERY row of the table (as Airtable does),
+     not only Gallery?-ticked ones. The by-photographer chart still uses
+     galleryRows(). */
   function galleriesLocationChart(galleries) {
-    var gal = galleryRows(galleries); if (!gal.length) return null;
+    var gal = galleries || []; if (!gal.length) return null;
     var locs = chartLocs(gal); if (!locs) return null;
     var mc = buildMonthlyCounts(gal, locs, function (r) { return r.location; });
     if (!mc.buckets.length) return null;
@@ -779,7 +821,7 @@ var Bookings = (function () {
   function fmtShortDate(iso) { var p = iso.split("-"); return (+p[1]) + "/" + (+p[2]) + "/" + p[0]; }
   function lineChart(title, dates, val, series, opts) {
     opts = opts || {};
-    var colorFn = opts.colorFn || locColor, legend = opts.legend || "Location", dots = opts.dots, hideLegend = opts.hideLegend;
+    var colorFn = opts.colorFn || locColor, legend = opts.legend || "Location", dots = opts.dots, hideLegend = opts.hideLegend, labelFn = opts.labelFn || fmtShortDate;
     var padL = 52, padT = 18, padB = 56, legendW = hideLegend ? 24 : 120, W = 1200, H = 320;
     var plotW = W - padL - legendW, plotH = H - padT - padB, n = dates.length;
     var maxV = 1;
@@ -795,10 +837,10 @@ var Bookings = (function () {
       svg += '<line x1="' + padL + '" x2="' + (padL + plotW) + '" y1="' + gy + '" y2="' + gy + '" stroke="' + GRID + '" stroke-width="1"/>';
       svg += '<text x="' + (padL - 6) + '" y="' + (gy + 3) + '" class="ax" text-anchor="end">' + Math.round(gv).toLocaleString("en-GB") + "</text>";
     }
-    var step = Math.max(1, Math.round(n / 9));
+    var step = opts.everyLabel ? 1 : Math.max(1, Math.round(n / 9));
     for (var i = 0; i < n; i += step) {
       var lx = X(i), ly = padT + plotH + 14;
-      svg += '<text transform="rotate(-38 ' + lx + " " + ly + ')" x="' + lx + '" y="' + ly + '" class="ax" text-anchor="end">' + UI.esc(fmtShortDate(dates[i])) + "</text>";
+      svg += '<text transform="rotate(-38 ' + lx + " " + ly + ')" x="' + lx + '" y="' + ly + '" class="ax" text-anchor="end">' + UI.esc(labelFn(dates[i])) + "</text>";
     }
     series.forEach(function (l, li) {
       var pts = [];
@@ -808,7 +850,7 @@ var Bookings = (function () {
     if (dots) series.forEach(function (l, li) {
       dates.forEach(function (d, ix) {
         var v = (val[l] && val[l][d]) || 0;
-        svg += '<circle cx="' + X(ix).toFixed(1) + '" cy="' + Y(v).toFixed(1) + '" r="3.2" fill="' + colorFn(l, li) + '" class="bar" data-tip="' + UI.esc(fmtShortDate(d) + " — " + Math.round(v).toLocaleString("en-GB")) + '"/>';
+        svg += '<circle cx="' + X(ix).toFixed(1) + '" cy="' + Y(v).toFixed(1) + '" r="3.2" fill="' + colorFn(l, li) + '" class="bar" data-tip="' + UI.esc(labelFn(d) + " · " + l + " — " + Math.round(v).toLocaleString("en-GB")) + '"/>';
       });
     });
     if (!hideLegend) {
@@ -825,15 +867,19 @@ var Bookings = (function () {
     attachTips(card);
     return card;
   }
+  /* Sessions summed per calendar month (from Pretty Date) per market */
   function trafficChart(traffic) {
     if (!traffic || !traffic.length) return null;
     var locs = chartLocs(traffic); if (!locs) return null;
-    var dset = {}; traffic.forEach(function (t) { if (t.date) dset[t.date] = true; });
-    var dates = Object.keys(dset).sort();
-    if (dates.length < 2) return null;
+    var mset = {}; traffic.forEach(function (t) { if (t.date) mset[t.date.slice(0, 7)] = true; });
+    var months = Object.keys(mset).sort();
+    if (months.length < 2) return null;
     var val = {}; locs.forEach(function (l) { val[l] = {}; });
-    traffic.forEach(function (t) { if (t.date && val[t.location]) val[t.location][t.date] = (val[t.location][t.date] || 0) + t.value; });
-    return lineChart("Website traffic", dates, val, locs, { colorFn: locColor, legend: "Location" });
+    traffic.forEach(function (t) {
+      var m = t.date ? t.date.slice(0, 7) : null;
+      if (m && val[t.location]) val[t.location][m] = (val[t.location][m] || 0) + t.value;
+    });
+    return lineChart("Website traffic", months, val, locs, { colorFn: locColor, legend: "Location", dots: true, labelFn: monthLabelFull, everyLabel: true });
   }
 
   /* ---------------- edits: summed value per month (from the edits table) ---------------- */
@@ -851,7 +897,7 @@ var Bookings = (function () {
   }
   function editsTotalChart(edits) {
     if (!edits || !edits.length || !edits.some(function (r) { return r.date; })) return null;
-    var months = monthKeysPresent(edits).slice(-12);
+    var months = monthKeysPresent(edits);   // every month in the table, not a rolling 12
     if (months.length < 2) return null;
     var order = months.map(lastDayIso), total = {};
     order.forEach(function (iso) { total[iso] = 0; });
@@ -888,9 +934,10 @@ var Bookings = (function () {
   function reEditsChart(edits) {
     var rows = (edits || []).filter(function (r) { return r.reEdits != null && !isNaN(r.reEdits) && r.date; });
     if (!rows.length) return null;
-    var maxRaw = Math.max.apply(null, rows.map(function (r) { return r.reEdits; }));
-    var scale = maxRaw <= 1.5 ? 100 : 1;   // Airtable percent fields come through as fractions
-    var months = monthKeysPresent(rows).slice(-12);
+    // "Re-Edit %" is a decimal (0.106 = 10.6%): average the locations'
+    // values for each Month, then show ×100 — as Airtable's chart does
+    var scale = 100;
+    var months = monthKeysPresent(rows);   // every month in the table, not a rolling 12
     if (!months.length) return null;
     var sum = {}, cnt = {};
     months.forEach(function (ym) { sum[ym] = 0; cnt[ym] = 0; });
