@@ -75,6 +75,43 @@ var Tasks = (function () {
   function createdCityOf(t) { return t.createdCity || (Store.member(t.assignedBy) || {}).city || DEFAULT_CITY; }
   function sid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
 
+  /* ---------- checklist items ---------- */
+  var SUB_MAX = 500;   // max characters per checklist item (was 160)
+
+  /* Click a checklist item's text to edit it in place: Enter or clicking
+     away saves, Escape cancels. onSave(newText) persists the change.
+     Used by every checklist in Tasks so they all behave the same. */
+  function editableSubText(row, s, onSave) {
+    var span = row.querySelector(".subtask-text");
+    span.title = "Click to edit";
+    span.classList.add("subtask-editable");
+    span.addEventListener("click", function (e) {
+      e.preventDefault(); e.stopPropagation();   // the text sits in a <label>: don't tick the box
+      if (row.querySelector(".subtask-edit-input")) return;
+      var ta = document.createElement("textarea");
+      ta.className = "subtask-edit-input";
+      ta.maxLength = SUB_MAX; ta.rows = 1; ta.value = s.text;
+      ta.setAttribute("aria-label", "Edit checklist item");
+      span.style.display = "none";
+      span.parentNode.insertBefore(ta, span.nextSibling);
+      function fit() { ta.style.height = "auto"; ta.style.height = ta.scrollHeight + "px"; }
+      var finished = false;
+      function finish(save) {
+        if (finished) return; finished = true;
+        var v = ta.value.replace(/\s+/g, " ").trim().slice(0, SUB_MAX);
+        ta.remove(); span.style.display = "";
+        if (save && v && v !== s.text) { span.textContent = v; onSave(v); }
+      }
+      ta.addEventListener("input", fit);
+      ta.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" && !ev.isComposing) { ev.preventDefault(); finish(true); }
+        else if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(false); }   // don't close the modal
+      });
+      ta.addEventListener("blur", function () { finish(true); });
+      fit(); ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+    });
+  }
+
   /* can this user edit/delete this task? */
   function canEditTask(t) {
     var me = Store.me();
@@ -409,7 +446,7 @@ var Tasks = (function () {
       '<div class="field"><label>Subtasks / checklist (optional)</label>' +
       '  <div id="tk-subtasks" class="subtask-edit"></div>' +
       '  <div class="subtask-add">' +
-      '    <input type="text" id="tk-subtask-input" placeholder="Add a checklist item…" maxlength="160">' +
+      '    <input type="text" id="tk-subtask-input" placeholder="Add a checklist item…" maxlength="' + SUB_MAX + '">' +
       '    <button type="button" class="btn btn-sm" id="tk-subtask-add">Add</button>' +
       "  </div></div>" +
       '<div class="field-row">' +
@@ -474,13 +511,14 @@ var Tasks = (function () {
           row.querySelector(".subtask-text").classList.toggle("done", s.done);
         };
         row.querySelector(".subtask-x").onclick = function () { subtasks.splice(idx, 1); renderSubEdit(); };
+        editableSubText(row, s, function (v) { s.text = v; });   // saved with the form
         subWrap.appendChild(row);
       });
     }
     renderSubEdit();
     var subInput = sh.body.querySelector("#tk-subtask-input");
     function addSub() {
-      var v = subInput.value.trim();
+      var v = subInput.value.trim().slice(0, SUB_MAX);
       if (!v) return;
       subtasks.push({ id: sid(), text: v, done: false });
       subInput.value = ""; renderSubEdit(); subInput.focus();
@@ -560,7 +598,7 @@ var Tasks = (function () {
         '<td><input class="kpi-title-input" type="text" placeholder="What KPI needs tracking?" maxlength="160">' +
         '  <button type="button" class="kpi-subtoggle">+ Subtasks</button>' +
         '  <div class="kpi-subpanel hidden"><div class="kpi-sublist"></div>' +
-        '    <div class="kpi-subadd"><input type="text" class="kpi-subinput" placeholder="Add a subtask…" maxlength="160">' +
+        '    <div class="kpi-subadd"><input type="text" class="kpi-subinput" placeholder="Add a subtask…" maxlength="' + SUB_MAX + '">' +
         '    <button type="button" class="btn btn-sm kpi-subaddbtn">Add</button></div></div></td>' +
         '<td><input class="kpi-date" type="date"></td>' +
         '<td><span class="kpi-pri"><span data-p="high">H</span><span data-p="med" class="on-med">M</span><span data-p="low">L</span></span></td>' +
@@ -599,12 +637,13 @@ var Tasks = (function () {
             item.querySelector(".subtask-text").classList.toggle("done", s.done);
           };
           item.querySelector(".subtask-x").onclick = function () { subtasks.splice(idx, 1); renderSub(); updateToggle(); };
+          editableSubText(item, s, function (v) { s.text = v; });   // saved with the KPI rows
           subList.appendChild(item);
         });
       }
       subToggle.onclick = function () { subPanel.classList.toggle("hidden"); if (!subPanel.classList.contains("hidden")) subInput.focus(); };
       function addSub() {
-        var v = subInput.value.trim(); if (!v) return;
+        var v = subInput.value.trim().slice(0, SUB_MAX); if (!v) return;
         subtasks.push({ id: sid(), text: v, done: false });
         subInput.value = ""; renderSub(); updateToggle(); subInput.focus();
       }
@@ -707,7 +746,7 @@ var Tasks = (function () {
       '  <div class="checklist-head">Checklist / Subtasks <span id="dt-checklist-progress" class="checklist-progress"></span></div>' +
       '  <div id="dt-subtasks"></div>' +
       '  <div class="subtask-add">' +
-      '    <input type="text" id="dt-subtask-input" placeholder="Add a checklist item…" maxlength="160">' +
+      '    <input type="text" id="dt-subtask-input" placeholder="Add a checklist item…" maxlength="' + SUB_MAX + '">' +
       '    <button class="btn btn-sm" id="dt-subtask-add">Add</button>' +
       "  </div>" +
       "</div>" +
@@ -759,12 +798,16 @@ var Tasks = (function () {
         row.querySelector(".subtask-x").onclick = function () {
           persistSubs(function (list) { var i = list.map(function (x) { return x.id; }).indexOf(s.id); if (i > -1) list.splice(i, 1); });
         };
+        // edit in place — saves straight to the database
+        editableSubText(row, s, function (v) {
+          persistSubs(function (list) { var x = list.find(function (i) { return i.id === s.id; }); if (x) x.text = v; });
+        });
         checklistEl.appendChild(row);
       });
     }
     var addSubInput = sh.body.querySelector("#dt-subtask-input");
     function addDetailSub() {
-      var v = addSubInput.value.trim();
+      var v = addSubInput.value.trim().slice(0, SUB_MAX);
       if (!v) return;
       addSubInput.value = "";
       persistSubs(function (list) { list.push({ id: sid(), text: v, done: false }); });
