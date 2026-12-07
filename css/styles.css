@@ -989,6 +989,22 @@ table.supplier-table tbody tr:hover { background: var(--cream); }
 .subtask-text { font-size: 14px; }
 .subtask-text.done { text-decoration: line-through; color: var(--grey); }
 
+/* long items (up to 500 chars): wrap inside the row, never overflow it —
+   even unbroken text like URLs — with the box and × pinned to the first line */
+.subtask-item, .subtask-edit-item, .subtask-check, .field .subtask-check { align-items: flex-start; }
+.subtask-check { min-width: 0; }
+.subtask-check input { margin-top: 3px; }
+.subtask-text { flex: 1; min-width: 0; overflow-wrap: anywhere; word-break: break-word; line-height: 1.45; }
+.subtask-x { flex: none; }
+.subtask-editable { cursor: text; border-radius: 3px; }
+.subtask-editable:hover { background: rgba(0, 0, 0, .04); }
+.subtask-edit-input {
+  flex: 1; min-width: 0; resize: none; overflow: hidden;
+  font: inherit; font-size: 14px; line-height: 1.45; color: var(--fg);
+  border: 0; border-bottom: 1px solid var(--fg); background: transparent;
+  padding: 0 0 2px; margin: 0; outline: 0;
+}
+
 /* ================= TASK DETAIL ================= */
 .detail-grid {
   display: grid; grid-template-columns: 120px 1fr; gap: 14px 20px;
